@@ -2208,6 +2208,10 @@ triton::FuncOp amendFuncOp(triton::FuncOp funcOp,
                            const TargetInfoBase &targetInfo) {
   // Push back two new arguments that indicate the current pointer to shared
   // memory and global scratch memory.
+  // NOTE: For kernel functions, no shared memory pointer is added because it is
+  // obtained from external symbol (@global_smem)
+  // For device function, the shared memory pointer is added as an argument
+
   auto loc = funcOp.getLoc();
   auto ctx = funcOp->getContext();
   auto sharedPtrTy =
@@ -2217,32 +2221,46 @@ triton::FuncOp amendFuncOp(triton::FuncOp funcOp,
 
   // 1. Modify the function type to add the new arguments.
   auto funcTy = funcOp.getFunctionType();
+  // initialize the ammend input types with the original input types
   auto amendedInputTy = llvm::to_vector<4>(funcTy.getInputs());
   bool isKernel = triton::isKernel(funcOp);
   if (isKernel && targetInfo.isCuda()) {
     for (auto i : llvm::seq(amendedInputTy.size())) {
       if (isa<triton::TensorDescInterface>(amendedInputTy[i])) {
+        // intermediate marker. Later, handleByvalTmaDescArgs turn it into
+        // LLVM/NVVM ABI attributes
         funcOp.setArgAttr(i, "tt.nv_tma_desc",
                           mlir::IntegerAttr::get(i32_ty, 1));
       }
     }
   }
   if (!isKernel) {
+    // NOTE: For device function, add the shared memory pointer as an argument
     amendedInputTy.push_back(sharedPtrTy);
   }
+  // NOTE: For both kernel and device function, add the global scratch memory
+  // pointer and profile scratch memory pointer as arguments
   amendedInputTy.push_back(globalPtrTy);
   amendedInputTy.push_back(profilePtrTy);
+
   auto amendedFuncTy =
       FunctionType::get(ctx, amendedInputTy, funcTy.getResults());
   // 2. Modify the argument attributes to add the new argument.
   SmallVector<NamedAttribute> amendedAttrs;
+
+  // NOTE: initialize ammendedAttrs with the original attributes except for the
+  // argument attributes, e.g. symbol name, function type, variadic marker
   filterFuncAttributes(funcOp, /*filterArgAttrs=*/true, amendedAttrs);
   if (auto argAttrs = funcOp.getAllArgAttrs()) {
     llvm::SmallVector<mlir::Attribute> amendedArgAttrs(argAttrs.begin(),
                                                        argAttrs.end());
     while (amendedArgAttrs.size() < amendedInputTy.size()) {
+      // NOTE: Add empty attribute for the new argument
+      // e.g. [attrs(x), attrs(y)] -> [attrs(x), attrs(y), {}, {}]
       amendedArgAttrs.emplace_back(DictionaryAttr::get(ctx));
     }
+    // NOTE: because MLIR function argument attributes are stored positionally,
+    // adding arguments means argument-attribute array must also be extended
     amendedAttrs.push_back(rewriter.getNamedAttr(
         funcOp.getArgAttrsAttrName(), rewriter.getArrayAttr(amendedArgAttrs)));
   }
@@ -2254,8 +2272,11 @@ triton::FuncOp amendFuncOp(triton::FuncOp funcOp,
   if (!isKernel) {
     region.addArgument(sharedPtrTy, loc);
   }
+  // NOTE: entry block must gain matching SSA block arguments
   region.addArgument(globalPtrTy, loc);
   region.addArgument(profilePtrTy, loc);
+
+  // moves region blocks from the original function into amendedFuncOp
   rewriter.inlineRegionBefore(region, amendedFuncOp.getBody(),
                               amendedFuncOp.end());
   return amendedFuncOp;
@@ -2265,6 +2286,13 @@ void handleArgPtrDatatype(triton::FuncOp funcOp, LLVM::LLVMFuncOp &llvmFuncOp) {
   // The convertion from triton::PointerType to LLVM::LLVMPointerType losts
   // the pointee datatype information.
   // This function add back the pointee datatype information to arg attribute.
+
+  // NOTE: store the pointee datatype in argument attribute "tt.pointee_type"
+  /*
+    llvm.func @kernel(
+      %x: !llvm.ptr {tt.pointee_type = f32}
+    )
+  */
   FunctionType fty = funcOp.getFunctionType();
   for (unsigned i = 0; i < fty.getNumInputs(); ++i) {
     auto argType = fty.getInput(i);

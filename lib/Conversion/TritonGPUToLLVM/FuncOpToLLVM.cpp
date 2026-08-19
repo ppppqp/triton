@@ -33,6 +33,7 @@ struct FuncOpConversion : public ConvertOpToLLVMPattern<triton::FuncOp> {
   static LogicalResult handleByvalTmaDescArgs(LLVM::LLVMFuncOp &llvmFuncOp) {
     const bool isKernel = triton::isKernel(llvmFuncOp);
     for (unsigned i = 0; i < llvmFuncOp.getNumArguments(); ++i) {
+      // NOTE: for each argument
       const auto attrs = llvmFuncOp.getArgAttrDict(i);
       if (!attrs) {
         continue;
@@ -40,9 +41,14 @@ struct FuncOpConversion : public ConvertOpToLLVMPattern<triton::FuncOp> {
 
       for (const auto &attr : attrs) {
         if (attr.getName() == "tt.nv_tma_desc") {
+          // NOTE: for each attribute of this argument, if it is
+          // `tt.nv_tma_desc`, then we need to map it to the appropriate LLVM
+          // and NVVM attributes.
+
           const auto i32_type = IntegerType::get(llvmFuncOp.getContext(), 32);
           assert(attr.getValue() == mlir::IntegerAttr::get(i32_type, 1));
           if (!isKernel) {
+            // NOTE: tt.nv_tma_desc is not supported for device functions
             return llvmFuncOp.emitError(
                 "tt.nv_tma_desc is not supported for device functions");
           }
@@ -53,10 +59,17 @@ struct FuncOpConversion : public ConvertOpToLLVMPattern<triton::FuncOp> {
               mlir::IntegerType::get(llvmFuncOp.getContext(), 8);
           const auto arrayType = mlir::LLVM::LLVMArrayType::get(
               llvmFuncOp.getContext(), byteType, 128);
+          // NOTE: llvm.byval because the TMA descriptor is treated as a
+          // 128-byte value passed through a pointer
           llvmFuncOp.setArgAttr(i, LLVM::LLVMDialect::getByValAttrName(),
                                 mlir::TypeAttr::get(arrayType));
+
+          // NOTE: nvvm.grid_constant tells nvvm that the kernel parameter
+          // refers to immutable grid-level parameter data
           llvmFuncOp.setArgAttr(i, NVVM::NVVMDialect::getGridConstantAttrName(),
                                 mlir::UnitAttr::get(llvmFuncOp.getContext()));
+          // NOTE: llvm.align = 64 because the descriptor must be 64-byte
+          // aligned
           llvmFuncOp.setArgAttr(i, LLVM::LLVMDialect::getAlignAttrName(),
                                 mlir::IntegerAttr::get(i32_type, 64));
         }
@@ -68,11 +81,16 @@ struct FuncOpConversion : public ConvertOpToLLVMPattern<triton::FuncOp> {
   static void attachKernelAttributes(LLVM::LLVMFuncOp newFuncOp,
                                      triton::FuncOp funcOp,
                                      ConversionPatternRewriter &rewriter) {
+
+    // NOTE: marks the LLVM function as an NVIDIA kernel rather than a normal
+    // callable function.
+    // latter LLVM/NVVM translation uses this to produce kernel annotations
     newFuncOp->setAttr(
         NVVM::NVVMDialect::getKernelFuncAttrName(),
         rewriter.getIntegerAttr(type::u1Ty(rewriter.getContext()), 1));
 
     // Determine the actual number of required warps.
+
     int numWarps = triton::gpu::lookupNumWarps(funcOp);
     if (auto totalNumWarps = funcOp.getParentOp()->getAttrOfType<IntegerAttr>(
             "ttg.total-num-warps"))
@@ -86,6 +104,10 @@ struct FuncOpConversion : public ConvertOpToLLVMPattern<triton::FuncOp> {
     }
 
     // Set `nvvm.maxnreg` if it was specified on the module.
+    /*
+      NOTE: ttg.maxnreg is converted to nvvm.maxnreg. This affect backend
+      register allocation
+    */
     if (Attribute maxnregAttr =
             funcOp.getParentOp()->getAttr(triton::gpu::AttrMaxRegistersName))
       newFuncOp->setAttr(NVVM::NVVMDialect::getMaxnregAttrName(), maxnregAttr);
@@ -99,6 +121,11 @@ struct FuncOpConversion : public ConvertOpToLLVMPattern<triton::FuncOp> {
 
     // Set an attribute for reqntidx, it could be used in latter LLVM codegen
     // for `nvvm.annotation` metadata.
+
+    /*
+      NOTE: each warp has 32 threads
+      reqntidx = 32 * numWarps
+    */
     newFuncOp->setAttr(NVVM::NVVMDialect::getReqntidAttrName(),
                        rewriter.getDenseI32ArrayAttr(32 * numWarps));
   }
@@ -109,6 +136,7 @@ struct FuncOpConversion : public ConvertOpToLLVMPattern<triton::FuncOp> {
     // Prevent LLVM's inliner to inline this function
     auto amendedFuncOp = amendFuncOp(funcOp, rewriter, targetInfo);
 
+    // type conversion
     FailureOr<LLVM::LLVMFuncOp> maybeNewFuncOp =
         mlir::convertFuncOpToLLVMFuncOp(amendedFuncOp, rewriter,
                                         *getTypeConverter());
@@ -117,25 +145,36 @@ struct FuncOpConversion : public ConvertOpToLLVMPattern<triton::FuncOp> {
     }
 
     LLVM::LLVMFuncOp newFuncOp = *maybeNewFuncOp;
+    // NOTE: llvm uses opaque pointers, so !tt.ptr<f32> becomes !llvm.ptr
+    // so we store it as an argument attribute
     handleArgPtrDatatype(funcOp, newFuncOp);
 
     auto ctx = funcOp->getContext();
 
     if (triton::isKernel(funcOp)) {
       // Set an attribute to indicate this function is a kernel entry.
+      // NOTE: this makes the kernel visible at the entry
       attachKernelAttributes(newFuncOp, funcOp, rewriter);
       newFuncOp.setLinkage(LLVM::Linkage::External);
     } else {
       // The noinline attribute will be used by the LLVM codegen to prevent
       // inlining.
       // https://github.com/llvm/llvm-project/blob/main/mlir/lib/Dialect/LLVMIR/IR/LLVMInlining.cpp#L267
+
+      /*
+        NOTE: for a non kernel function, this makes the function private to the
+        generated module. No inline and mark as internal linkage.
+      */
       newFuncOp.setPassthroughAttr(
           ArrayAttr::get(ctx, rewriter.getStringAttr("noinline")));
       newFuncOp.setLinkage(LLVM::Linkage::Internal);
+
+      // NOTE: a per function warp count associated with warp specialization.
       if (Attribute numWarps = funcOp->getAttr(triton::gpu::AttrNumWarpsName))
         newFuncOp->setAttr("ws_num_warps", numWarps);
     }
 
+    // NOTE: erase because we now use newFuncOp
     rewriter.eraseOp(funcOp);
     rewriter.eraseOp(amendedFuncOp);
 

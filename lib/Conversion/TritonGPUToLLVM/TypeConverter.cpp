@@ -48,6 +48,12 @@ Type TritonGPUToLLVMTypeConverter::convertTritonTensorType(
     RankedTensorType type, const TargetInfoBase &targetInfo) {
   auto ctx = type.getContext();
   Type eltType = convertType(type.getElementType());
+  /*
+      NOTE: a distributed tensor becomes an LLVM struct containing this thread's
+     unique elements For example, if each thread owns four elements:
+     tensor<128xf32, #blocked> becomes LLVM struct { f32, f32, f32, f32 }
+
+  */
   unsigned numElementsPerThread = getUniqueElemsPerThread(type);
   SmallVector<Type, 4> types(numElementsPerThread, eltType);
   return LLVM::LLVMStructType::getLiteral(ctx, types);
@@ -55,6 +61,24 @@ Type TritonGPUToLLVMTypeConverter::convertTritonTensorType(
 
 Type TritonGPUToLLVMTypeConverter::convertMemDescType(
     MemDescType type, const TargetInfoBase &targetInfo) {
+
+  /*
+      NOTE: generally becomes a struct:
+      {
+        base pointer(s)
+        i32 offset dimension 0
+        i32 offset dimension 1
+        ...
+      }
+
+      e.g. for a 2D tensor, becomes:
+      !llvm.struct<{
+        !llvm.ptr<shared-address-space>
+        i32,
+        i32
+      }>
+
+  */
   auto ctx = type.getContext();
   // base ptr
   auto ptrType = LLVM::LLVMPointerType::get(
@@ -63,6 +87,7 @@ Type TritonGPUToLLVMTypeConverter::convertMemDescType(
   if (isa<triton::nvidia_gpu::TensorMemoryEncodingAttr,
           triton::nvidia_gpu::TensorMemoryScalesEncodingAttr>(
           type.getEncoding())) {
+    // NOTE: for TMA descriptors, we only need the base pointer, no offsets
     return ptrType;
   }
 
