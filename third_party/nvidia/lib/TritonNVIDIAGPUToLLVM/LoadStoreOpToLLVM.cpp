@@ -83,10 +83,16 @@ struct LoadStoreConversionBase {
       : targetInfo(targetInfo), axisAnalysisPass(axisAnalysisPass) {}
 
   unsigned getContiguity(Value ptr) const {
+    /*
+    NOTE: AxisInfo proves how many pointer elements are consecutive.
+    The vector size is the smaller of that contiguity and the hardware
+    transaction limit
+    */
     return axisAnalysisPass.getContiguity(ptr);
   }
 
   unsigned getVectorSize(Value ptr) const {
+
     auto tensorTy = dyn_cast<RankedTensorType>(ptr.getType());
     if (!tensorTy)
       return 1;
@@ -125,6 +131,8 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
   LogicalResult
   matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+
+    // NOTE: source op: %result = tt.load %ptr, %mask, %other
     auto ctx = getContext();
     auto loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -137,6 +145,7 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
     LDBG("Lower LoadOp for " << ptr);
 
     // adaptor values
+    // NOTE: adapter values are already converted LLVM representation
     Value llPtr = adaptor.getPtr();
     Value llMask = adaptor.getMask();
     Value llOther = adaptor.getOther();
@@ -144,12 +153,15 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
     // Determine the vectorization size
     Type valueElemTy =
         typeConverter->convertType(getElementTypeOrSelf(op.getType()));
+
+    // NOTE: get vector size to load/store
     unsigned vec = getVectorSize(ptr);
     unsigned numElems = getUniqueElemsPerThread(ptr.getType());
     unsigned vecOrig = vec;
     if (llMask) {
       LLVM_DEBUG(DBGS() << "vec = " << vec
                         << " mask_alignment = " << getMaskAlignment(mask));
+      // NOTE: mask can shrink the vector size
       vec = std::min<size_t>(vec, getMaskAlignment(mask));
       LLVM_DEBUG(llvm::dbgs() << " vec = " << vec << '\n');
     }
@@ -228,6 +240,12 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       auto *dstsOpr = ptxBuilder.newListOperand();
       // If there is a `other` value, use it to init.
       bool init = other == nullptr;
+
+      /* NOTE:
+      A predicated PTX load leaves its destination unchanged when its predicate
+      is false Therefore, initialize destination from `other` if it is provided,
+      otherwise initialize to zero.
+      */
       for (size_t wordIdx = 0; wordIdx < nWords; ++wordIdx) {
         auto *opr = ptxBuilder.newOperand(writeConstraint,
                                           init); // =r operations
@@ -266,7 +284,7 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
           mov(dstsOpr->listGet(ii), opr);
         }
       }
-
+      // NOTE: the address is created from the first pointer of the vector group
       auto *addrOpr =
           ptxBuilder.newAddrOperand(ptrElems[vecStart], "l", in_off);
 
@@ -392,8 +410,14 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
 
     const size_t dtsize =
         std::max<int>(1, valueElemTy.getIntOrFloatBitWidth() / 8);
+
+    // NOTE: the number of bits in each value element
     const size_t valueElemNBits = dtsize * 8;
 
+    // NOTE: additional correctness predicate
+    // A layout may replicate one logical value across lanes/warps/blocks
+    // multiple loads from the same address is okay, but store may race
+    // so only store from one lane/warp/block is allowed
     auto freeVarMasks = getFreeVariableMasks(ptr.getType());
     if (op.getIgnoreCta())
       freeVarMasks[str_attr("block")] = 0;
@@ -405,13 +429,20 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
     Value l2PolicyReg =
         createCachePolicy(op.getEvict(), rewriter, loc, computeCapability);
     for (size_t vecStart = 0; vecStart < elemsPerThread; vecStart += vec) {
+
+      // NOTE: Group them into vectors
       // TODO: optimization when ptr is AddPtr with constant offset
       size_t in_off = 0;
-
+      // NOTE: maximum word width
       const size_t maxWordWidth = std::max<size_t>(32, valueElemNBits);
+      // NOTE: total width in bits
       const size_t totalWidth = valueElemNBits * vec;
       const size_t width = std::min(totalWidth, maxWordWidth);
       const size_t nWords = std::max<size_t>(1, totalWidth / width);
+
+      // NOTE: for example, for f16, width = 32, WordNElems is 2 because 2 f16
+      // elements can be packed into 1 f32 word For f64, width = 64, wordNElems
+      // is still 1
       const size_t wordNElems = width / valueElemNBits;
       assert(wordNElems * nWords * numVecs == elemsPerThread);
 
@@ -424,11 +455,14 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
       SmallVector<std::pair<Value, std::string>> asmArgs;
       for (size_t wordIdx = 0; wordIdx < nWords; ++wordIdx) {
         // llWord is a width-len composition
+        // NOTE: for each word
         Value llWord = b.undef(wordTy);
         // Insert each value element to the composition
         for (size_t elemIdx = 0; elemIdx < wordNElems; ++elemIdx) {
+          // NOTE: for each element in the word
           const size_t elemOffset = vecStart + wordIdx * wordNElems + elemIdx;
           assert(elemOffset < valueElems.size());
+          // NOTE: get the actual element value
           Value elem = valueElems[elemOffset];
           if (elem.getType().isInteger(1))
             elem = b.sext(i8_ty, elem);
@@ -455,6 +489,7 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
       auto *asmAddr =
           ptxBuilder.newAddrOperand(ptrElems[vecStart], "l", in_off);
 
+      // NOTE: using PTX inline asm to emit a store instruction
       auto &ptxStoreInstr =
           ptxBuilder.create("st")
               ->global()
@@ -1804,6 +1839,14 @@ void mlir::triton::NVIDIA::populateLoadStoreOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, const TargetInfo &targetInfo,
     int computeCapability, RewritePatternSet &patterns,
     ModuleAxisInfoAnalysis &axisInfoAnalysis, PatternBenefit benefit) {
+
+  /*
+  NOTE: Four groups of patterns:
+  load, store
+  atomicCAS, atomicRMW
+  asyncCopyGlobalToLocal, asyncCommitGroup, asyncWait, asyncCopyMbarrierArrive
+  asyncTMACopyGlobalToLocal, asyncTMACopyLocalToGlobal
+  */
   patterns.add<AsyncCopyGlobalToLocalOpConversion, AtomicCASOpConversion,
                AtomicRMWOpConversion>(typeConverter, targetInfo,
                                       axisInfoAnalysis, benefit);
