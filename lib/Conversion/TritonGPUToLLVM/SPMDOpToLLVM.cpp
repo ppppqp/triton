@@ -17,6 +17,8 @@ struct GetProgramIdOpConversion
   LogicalResult
   matchAndRewrite(triton::GetProgramIdOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+
+    // NOTE: targetInfo is the adapter to hardware vendors
     Value programId = targetInfo.programId(
         rewriter, op->getLoc(), op->getParentOfType<ModuleOp>(), op.getAxis());
     rewriter.replaceOp(op, programId);

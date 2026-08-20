@@ -58,6 +58,13 @@ public:
   SmallVector<Value> maybeDeduplicate(SourceOp op,
                                       SmallVector<Value> resultVals) const {
     auto ctx = op.getContext();
+    /* NOTE:
+    Suppose a tensor has four register element per thread, but axis analysis
+    proves that some values are identical because an axis was broadcast
+    e.g. computed values: [a0, a1, a2, a3]
+    axis analysis: a0 == a2, a1 == a3
+    then we can deduplicate the computation to: [a0, a1, a0, a1]
+    */
     if (!isMemoryEffectFree(op))
       // the op has side effects: can't dedup
       return resultVals;
@@ -91,6 +98,7 @@ public:
     auto bases_inv = invReg.getBases();
     for (auto [c, d] : llvm::zip(constancy, dims)) {
       assert(llvm::isPowerOf2_32(c));
+      // NOTE: remove bases along constant dimensions
       for (int i = 0; i < llvm::Log2_32(c); i++) {
         bases_inv[d][i] = {0};
       }
@@ -110,6 +118,11 @@ public:
   LogicalResult
   matchAndRewrite(SourceOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    /* NOTE:
+    for arith.addf %a %b : tensor<128xf32, #blocked>
+    we have resultTy=tensor<128xf32, #blocked>, resultElementTy=f32, elemTy=f32,
+    operands=[%a, %b]
+    */
     auto resultTy = op.getType();
     Location loc = op->getLoc();
     // element type
@@ -117,16 +130,35 @@ public:
     Type elemTy = this->getTypeConverter()->convertType(resultElementTy);
     SmallVector<SmallVector<Value>> allOperands;
     for (auto operand : adaptor.getOperands()) {
+      /* NOTE: transposes the operand representation
+      before: %a -> [a0, a1, a2, ...], %b -> [b0, b1, b2, ...]
+      after: allOperands = [[a0, b0], [a1, b1], [a2, b2], ...]
+      This is because the elementwise operation is applied to each pair of
+      elements from the operands.
+
+       */
       auto subOperands = unpackUniqueTensorElements(loc, operand, rewriter);
       allOperands.resize(subOperands.size());
       for (auto v : llvm::enumerate(subOperands))
         allOperands[v.index()].push_back(v.value());
     }
     if (allOperands.size() == 0)
+      // NOTE: no operand, add an empty operand to make sure executes at least
+      // once
       allOperands.push_back({});
 
     SmallVector<Value> resultVals;
     for (auto it = allOperands.begin(), end = allOperands.end(); it != end;) {
+      /*
+      NOTE: emit the results
+      For scalar operations, conversion consumes only the first group
+      e.g. operands[0] = [a0, b0], curr = [a0 + b0]
+      For vector operations, conversion consumes multiple groups
+      e.g. operands[0] = [a0], operands[1] = [a1], ... curr = [a0, a1, ...]
+
+
+      createDestOps is mlir interface?
+      */
       auto curr = static_cast<const ConcreteT *>(this)->createDestOps(
           op, adaptor, rewriter, elemTy, MultipleOperandsRange(it, end), loc);
       if (curr.size() == 0)
@@ -139,6 +171,15 @@ public:
       it += curr.size();
     }
     resultVals = maybeDeduplicate(op, resultVals);
+    // NOTE: after elementwise operation, pack the results back into a tensor
+    /*
+      %undef = llvm.mlir.undef
+      : !llvm.struct<(f32, f32, f32, f32)>
+      %r0 = llvm.insertvalue %v0, %undef[0]
+      %r1 = llvm.insertvalue %v1, %r0[1]
+      %r2 = llvm.insertvalue %v2, %r1[2]
+      %r3 = llvm.insertvalue %v3, %r2[3]
+    */
     Value view = packUniqueTensorElements(loc, this->getTypeConverter(),
                                           resultVals, rewriter, resultTy);
     rewriter.replaceOp(op, view);

@@ -346,6 +346,14 @@ struct FpToFpOpConversion
   using ElementwiseOpConversionBase<
       FpToFpOp, FpToFpOpConversion>::ElementwiseOpConversionBase;
 
+  /*
+  NOTE: handles
+  FP16 -> FP32
+  FP32 -> BF16
+  FP32 -> FP16
+  FP8E4M3 -> FP16/BF16/FP32
+  FP16/BF16/FP32 -> FP8E4M3
+  */
   explicit FpToFpOpConversion(LLVMTypeConverter &typeConverter,
                               ModuleAxisInfoAnalysis &axisAnalysisPass,
                               int computeCapability,
@@ -563,6 +571,8 @@ struct FDivOpConversion
     unsigned bitwidth = getIntOrFloatOrPtrBitWidth(elemTy);
     StringRef name;
     Type resultTy;
+    // NOTE: lower to different nvvm intrinsics based on the bitwidth of the
+    // operands.
     if (32 == bitwidth) {
       name = "llvm.nvvm.div.full";
       resultTy = f32_ty;
@@ -645,7 +655,9 @@ struct ExpOpConversionApprox
     // For non-FP32 input, call __nv_expf for higher-precision calculation
     if (getIntOrFloatOrPtrBitWidth(elemTy) != 32)
       return {};
-
+    /*
+    NOTE: exp(x) = exp2(x * log2(e)))
+    */
     const double log2e = 1.4426950408889634;
     Value prod = b.fmul(f32_ty, operands[0][0], b.f32_val(log2e));
 
@@ -883,14 +895,17 @@ void mlir::triton::NVIDIA::populateElementwiseOpToLLVMPatterns(
     const TargetInfo &targetInfo, PatternBenefit benefit) {
   using namespace mlir::triton::gpu;
 
+  // NOTE: register NVIDIA-specific precise operations
   patterns.add<ElementwiseToIntrinsicOpConversion<triton::PreciseSqrtOp>>(
       typeConverter, axisInfoAnalysis, "llvm.nvvm.sqrt.rn.f", benefit);
   patterns.add<ElementwiseToIntrinsicOpConversion<triton::PreciseDivFOp>>(
       typeConverter, axisInfoAnalysis, "llvm.nvvm.div.rn.f", benefit);
 
+  // NOTE: generic registration (LLVM)
   mlir::triton::populateElementwiseOpToLLVMPatterns(
       typeConverter, patterns, axisInfoAnalysis, targetInfo, benefit);
 
+  // NOTE: NVIDIA-specific floating point conversions
 #define POPULATE_OP(SRC_OP, DST_OP)                                            \
   patterns.add<ElementwiseOpConversion<SRC_OP, DST_OP>>(                       \
       typeConverter, axisInfoAnalysis, benefit)

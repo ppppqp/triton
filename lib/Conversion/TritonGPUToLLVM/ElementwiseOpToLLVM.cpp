@@ -642,6 +642,23 @@ void mlir::triton::populateElementwiseOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     ModuleAxisInfoAnalysis &axisInfoAnalysis, const TargetInfoBase &targetInfo,
     PatternBenefit benefit) {
+
+  /*
+    High level:
+    distributed tensor value
+      |
+      | unpack this thread's elements
+      v
+    scalar LLVM values
+      |
+      | apply the operation element-by-element
+      v
+    scalar LLVM results
+      |
+      | repack
+      v
+    LLVM struct representing this thread's tensor fragment
+  */
 #define POPULATE_UNARY_OP(SRC_OP, DST_OP)                                      \
   patterns.add<ElementwiseOpConversion<SRC_OP, DST_OP>>(                       \
       typeConverter, axisInfoAnalysis, benefit);
@@ -671,7 +688,10 @@ void mlir::triton::populateElementwiseOpToLLVMPatterns(
 #define POPULATE_BINARY_OP(SRC_OP, DST_OP)                                     \
   patterns.add<ElementwiseOpConversion<SRC_OP, DST_OP>>(                       \
       typeConverter, axisInfoAnalysis, benefit);
+  /*
+    NOTE: Generic registration using macro
 
+  */
   POPULATE_BINARY_OP(arith::SubIOp, LLVM::SubOp) // -
   POPULATE_BINARY_OP(arith::AddIOp, LLVM::AddOp) // +
   POPULATE_BINARY_OP(arith::MulIOp, LLVM::MulOp) // *

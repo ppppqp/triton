@@ -388,6 +388,7 @@ std::optional<int> getWarpGroupStartThreadId(Block *block) {
 }
 
 Value getThreadId(OpBuilder &rewriter, Location loc) {
+  // NOTE: get thread id, which is used as a helper across the codebase
   Value tid =
       ::mlir::gpu::ThreadIdOp::create(rewriter, loc, ::mlir::gpu::Dimension::x);
   tid = arith::IndexCastOp::create(rewriter, loc, i32_ty, tid);
@@ -1031,6 +1032,15 @@ lowerLocalLdSt(Location loc, MLIRContext *ctx,
 SmallVector<Value> unpackLLElements(Location loc, Value llvmStruct,
                                     RewriterBase &rewriter) {
   assert(bool(llvmStruct) && "can not unpack null values");
+  /*
+  NOTE:
+  Given %a: !llvm.struct<(f32, f32, f32, f32)>
+  produces the following IR:
+  %a0 = llvm.extractvalue %a[0]
+  %a1 = llvm.extractvalue %a[1]
+  %a2 = llvm.extractvalue %a[2]
+  %a3 = llvm.extractvalue %a[3]
+  */
   if (llvmStruct.getType().isIntOrIndexOrFloat() ||
       isa<triton::PointerType>(llvmStruct.getType()) ||
       isa<LLVM::LLVMPointerType>(llvmStruct.getType()))
