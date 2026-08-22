@@ -33,8 +33,30 @@ public:
   LogicalResult
   matchAndRewrite(triton::ReduceOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+
+    /*
+    NOTE: lowers a tensor reduction in stages according to where the
+    reduction-axis elements live. registers -> lanes -> warps -> blocks ->
+    result layout.
+    A simple reduction looks like this:
+    %result = tt.reduce %input axis 0 {
+      ^bb0(%lhs: f32, %rhs: f32):
+        %sum = arith.addf %lhs, %rhs : f32
+        tt.reduce.return %sum : f32
+    }
+    */
     ReduceOpHelper helper(op);
     Location loc = op->getLoc();
+
+    /*
+    NOTE: acc[operand number][thread-local register number]
+    For a single-input reduction where each thread has 4 values:
+    accs = [x0, x1, x2, x3]
+    For a two-input argmax-like reduction:
+    accs = [[value0, value1, value2, value3],
+             [index0, index1, index2, index3]]
+
+    */
     auto accs = unpackInputs(loc, op, adaptor, rewriter);
     unsigned axis = op.getAxis();
 
@@ -70,6 +92,9 @@ public:
     bool lastCvtCrossesCTAs = false;
     int i = 0;
     while (regLl.getOutDimSize(kAxis) != 1) {
+      // NOTE: while the reduction axis still has warp/block ownership, continue
+      // reducing
+      // the layout is updated after each stage
       LinearLayout tmpLl = ReduceOpHelper::getInterLayout(regLl, axis);
 
       // Emit a barrier if we are reusing the shmem
@@ -85,6 +110,7 @@ public:
     }
     assert(i <= 2 && "expected at most 2 rounds of warp reductions");
     // Remove the axis dimension, which at this point is of size 1
+    // NOTE: remove reduced axis
     regLl = removeStandardDim(regLl, axis);
 
     // Convert to output layout if we didn't fit the warp bases within zero
@@ -138,6 +164,17 @@ private:
   void accumulate(Location loc, ConversionPatternRewriter &rewriter,
                   Region &combineOp, SmallVector<Value> &acc, ValueRange cur,
                   Value pred = {}) const {
+    /*
+    NOTE: clones the combine region and inlines it at the current lowering point
+    e.g. for a sum reduction, the region is:
+    ^bb0(%lhs: f32, %rhs: f32):
+      %sum = arith.addf %lhs, %rhs : f32
+      tt.reduce.return %sum : f32
+
+    the combined result is:
+    %new_acc = arith.addf %acc, %cur
+
+    */
     auto results = applyCombineOp(loc, rewriter, combineOp, acc, cur, pred);
     if (acc.size() < results.size()) {
       acc.resize(results.size());
@@ -231,6 +268,9 @@ private:
   reduceWithinThreads(triton::ReduceOp op, LinearLayout layout,
                       SmallVector<SmallVector<Value>> accs,
                       ConversionPatternRewriter &rewriter) const {
+
+    // NOTE: the question: which register-index bits move along the reduction
+    // axis
     auto *ctx = op.getContext();
     auto loc = op.getLoc();
     unsigned axis = op.getAxis();
@@ -239,6 +279,8 @@ private:
     auto basesPerDim = linearAttr.basesPerDim(kReg, /*skipBroadcast=*/true);
     unsigned axisPack = basesPerDim[axis];
     if (axisPack == 1) {
+      // NOTE: each thread owns only one value along the reduction axis, so we
+      // don't need to reduce within threads
       return {std::move(layout), std::move(accs)};
     }
 

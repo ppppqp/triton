@@ -1900,6 +1900,10 @@ triton::LinearLayout minimalCvtLayout(const triton::LinearLayout &srcLayout,
 
   auto conversion = dstLayout.invertAndCompose(srcLayout);
   // Try to quotient by the slower-moving subspace first.
+  /*
+  NOTE: remove the dimensions where mapping is identity. E.g. dimension that is
+  unchanged
+  */
   for (auto dim : commonDims) {
     auto quotient = conversion.quotient(dim);
     if (!quotient)

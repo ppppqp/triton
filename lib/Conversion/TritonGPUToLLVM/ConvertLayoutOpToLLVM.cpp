@@ -46,6 +46,9 @@ struct ConvertLayoutOpConversion
     auto kLane = str_attr("lane");
     auto kRegister = str_attr("register");
 
+    // NOTE: remove zero register bases.
+    // Zero basis represents replication: changing that register bit does not
+    // change the logical tensor coordinate
     auto srcLayout = toLinearLayout(srcTy).removeZeroBasesAlongDim(kRegister);
     auto dstLayout = toLinearLayout(dstTy).removeZeroBasesAlongDim(kRegister);
     LinearLayout conversion = minimalCvtLayout(srcLayout, dstLayout);
@@ -71,12 +74,15 @@ struct ConvertLayoutOpConversion
       //         to move values using warp shuffles, though if the pattern is
       //         expensive enough we fall back to using shared memory
       if (cvtNeedsWarpShuffle(op))
+        // NOTE: only use this when conversion is not too expensive, otherwise
+        // use shared memory
         return transferWithinWarp(op, srcLayout, dstLayout, adaptor, rewriter);
 
       transferSwizzlingLocalMem(op, adaptor.getSrc(), srcLayout, dstLayout,
                                 rewriter);
       return success();
     } else if (llvm::is_contained(dims, kRegister)) {
+      // NOTE: dims does not contain block/warp/lane
       // Case 4. Transfer between values in the same thread, in which case we
       //         simply reorder the elements of adaptor.getSrc().
       return transferWithinThread(op, conversion, adaptor, rewriter);
@@ -105,6 +111,8 @@ struct ConvertLayoutOpConversion
     auto inVals = unpackUniqueTensorElements(loc, adaptor.getSrc(), rewriter);
     SmallVector<Value> outVals(conversion.getInDimSize(kRegister));
     for (int i = 0; i < outVals.size(); i++) {
+      // NOTE: invals --apply(conversion)--> outvals
+      // outVals = {inVals[2], inVals[0], inVals[3], inVals[1]} for example
       auto srcIdx = conversion.apply({{kRegister, i}}).begin()->second;
       assert(srcIdx < inVals.size());
       outVals[i] = inVals[srcIdx];
@@ -125,6 +133,8 @@ struct ConvertLayoutOpConversion
     // We handle transformations recursively as they all need a preprocessing
     // and a postprocessing step.
 
+    // NOTE: shared memory instruction can not directly handle every logical
+    // element representation.
     // Handle pointer types as 64-bit integers
     if (isa<LLVM::LLVMPointerType>(llvmElemTy)) {
       auto llvmElemTyPtr = i64_ty;
@@ -162,6 +172,11 @@ struct ConvertLayoutOpConversion
     int32_t vecBitwidth =
         triton::gpu::getVecBitwidthLdSt(srcLayout, dstLayout, bitwidth);
     auto [dstTile, srcTile] = targetInfo.getSharedLdStTiles(vecBitwidth);
+
+    // NOTE: this construct an intermediate mapping (reg, lane, warp, block,
+    // reps) -> shared memory coordinate
+    // so that source layout can have efficient shared store
+    // and destination layout can have efficient shared load
     auto smem = optimalSwizzlingLdSt(srcLayout, dstLayout, bitwidth, numBanks,
                                      srcTile, dstTile);
 
@@ -323,12 +338,14 @@ struct ConvertLayoutOpConversion
     }
 
     // Apply pReg.
+    // NOTE: within thread conversion
     SmallVector<Value> newInVals(regDim);
     for (const auto &[i, v] : llvm::enumerate(inVals))
       newInVals[pReg.apply({{kReg, i}})[0].second] = v;
     inVals = std::move(newInVals);
 
     // Pack registers if possible.
+    // NOTE: NVIDIA shuffle instructions operate naturally on 32-bit registers.
     int elemsPerVec = 1 << nPack;
     int bitsPerVecElem = 32 / elemsPerVec;
     if (elemsPerVec > 1) {
@@ -418,6 +435,13 @@ struct ConvertLayoutOpConversion
       Location loc, ConversionPatternRewriter &rewriter, ArrayRef<Value> inVals,
       int nPack, const LinearLayout &pLane, bool pLaneIsTrivial,
       ArrayRef<TranspositionInfo> mixedTranspositions) const {
+
+    /*
+    NOTE: three conceptual stages:
+    1. register select/permute
+    2. lane shuffle
+    3. register select/permute
+    */
     auto *ctx = rewriter.getContext();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto kLane = str_attr("lane");
@@ -460,6 +484,8 @@ struct ConvertLayoutOpConversion
       uint16_t botSel = preShuf ? t.botPreSel : t.botPostSel;
 
       SmallVector<Value> newVals(numRegs);
+
+      // NOTE: choose between paired registers based on lane-ID bit
       Value lBitVal = b.and_(laneId, b.i32_val(1 << lIdx));
       Value lBitOff = b.icmp_eq(lBitVal, b.i32_val(0));
 
@@ -473,9 +499,11 @@ struct ConvertLayoutOpConversion
           Value v0 = vals[r0];
           Value v1 = vals[r1];
           if (topSel == 0x3210 && botSel == 0x7654) {
+            // NOTE: simple case
             newVals[r0] = b.select(lBitOff, v0, v1);
             newVals[r1] = b.select(lBitOff, v1, v0);
           } else {
+            // NOTE: general case: use targetInfo.permute
             Value sel00 = b.i32_val(topSel);
             Value sel01 = b.i32_val(preShuf ? botSel : (topSel ^ 0x4444));
             Value sel10 = b.i32_val(botSel);
@@ -494,6 +522,7 @@ struct ConvertLayoutOpConversion
     for (const auto &t : mixedTranspositions)
       vals = applySwap(t, /*preShuf=*/true);
     // Stage 2 (shfl)
+
     Value laneIdPerm;
     if (!pLaneIsTrivial)
       laneIdPerm = triton::gpu::matrixVectorProd(b, pLaneInv, laneId);
@@ -511,6 +540,7 @@ struct ConvertLayoutOpConversion
           vals[r] = targetInfo.shuffleXor(rewriter, loc, vals[r], mask);
       } else {
         Value srcIdx = b.xor_(laneIdPerm, b.i32_val(mask));
+        // NOTE: moves data across lanes
         vals[r] = targetInfo.shuffleIdx(rewriter, loc, vals[r], srcIdx);
       }
     }
@@ -527,6 +557,14 @@ struct ConvertLayoutOpConversion
     // Implements the effects of a single mixed transposition as in
     // `transferWithinWarpSwapImpl`, but uses auxiliary registers to hold the
     // values to be shuffled, resulting in fewer emitted instructions.
+
+    /*
+    NOTE: a simple case for transferWithinWarpSwapImpl
+    Rather than transforming every register in place, it:
+    1. selects only the values that need to move
+    2. shuffles the value
+    3. combine with the values that did not move
+    */
     int numRegs = inVals.size();
     int rIdx = t.transposition.first - nPack;
     int lIdx = t.transposition.second;

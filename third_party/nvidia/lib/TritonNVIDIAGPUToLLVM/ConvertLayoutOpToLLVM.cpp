@@ -38,6 +38,7 @@ struct ConvertLayoutOpSwizzlingConversion
     LinearLayout conversion = minimalCvtLayout(srcTy, dstTy);
     LinearLayout srcLayout = toLinearLayout(srcTy);
     LinearLayout dstLayout = toLinearLayout(dstTy);
+
     srcLayout = srcLayout.removeZeroBasesAlongDim(str_attr("register"));
     dstLayout = dstLayout.removeZeroBasesAlongDim(str_attr("register"));
 

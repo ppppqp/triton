@@ -568,6 +568,14 @@ getWarpLayoutConvertDecomposition(const LinearLayout &srcLayout,
   // `pLane`. Finally, we determine any selectors needed for byte permute
   // instructions in place of `selp` instructions when packing registers.
 
+  /*
+  NOTE: in simple words, we are trying to convert src (reg, lane) layout to dst
+  (reg, lane) layout. We can decompose to
+  - Preg(src_reg -> dst_reg)
+  - Plane(src_lane -> dst_lane)
+  - Pmixed(src_reg <-> dst_lane)
+
+  */
   assert(actionRemoveBroadcastedRegs(srcLayout).isIdentity() &&
          actionRemoveBroadcastedRegs(dstLayout).isIdentity() &&
          "expected layouts without broadcasted registers");
